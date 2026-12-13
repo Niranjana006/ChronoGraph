@@ -1,0 +1,166 @@
+# ChronosGraph — isolated EVALUATION stack
+#
+# Completely separate from the production/dev stack in docker-compose.yml:
+#   * own compose project name, containers, network, and named volumes
+#   * own host ports (bound to 127.0.0.1 only)
+#   * own credentials (all variables are EVAL_-prefixed and required)
+#   * distinct service hostnames (eval-*) so the production names
+#     "neo4j" / "postgres" / "redis" do NOT resolve inside this stack
+#   * the backend source is mounted read-only per sub-folder, and the
+#     production `.env` is NOT mounted, so the app cannot silently fall back
+#     to production settings (pydantic only sees the variables set below).
+#
+# ALWAYS start it with an explicit env file so Compose does not pick up the
+# production `.env` for interpolation:
+#
+#   docker compose -f docker-compose.eval.yml --env-file .env.eval up -d
+#
+# See README.eval.md.
+
+name: chronosgraph-eval
+
+x-eval-app-env: &eval-app-env
+  EVAL_STACK: "1"                      # marker used by the evaluation guard
+  NEO4J_URI: bolt://eval-neo4j:7687
+  NEO4J_USER: ${EVAL_NEO4J_USER:-neo4j}
+  NEO4J_PASSWORD: ${EVAL_NEO4J_PASSWORD:?set EVAL_NEO4J_PASSWORD in .env.eval}
+  POSTGRES_DSN: postgresql+asyncpg://${EVAL_POSTGRES_USER:-eval_user}:${EVAL_POSTGRES_PASSWORD:?set EVAL_POSTGRES_PASSWORD in .env.eval}@eval-postgres:5432/${EVAL_POSTGRES_DB:-chronosgraph_eval}
+  REDIS_URL: redis://eval-redis:6379/0
+  JWT_SECRET: ${EVAL_JWT_SECRET:?set EVAL_JWT_SECRET in .env.eval}
+  LLM_PROVIDER: groq
+  LLM_API_KEY: ${EVAL_LLM_API_KEY:-}
+  LLM_MODEL: ${EVAL_LLM_MODEL:-qwen/qwen3.8-27b}
+  EMBEDDING_MODEL: ${EVAL_EMBEDDING_MODEL:-BAAI/bge-small-en-v1.5}
+  # Pinned explicitly to the values that are currently EFFECTIVE in the dev
+  # stack (0.90 / 0.85), so the methodology is not silently changed.
+  AUTO_RESOLVE_CONFIDENCE_THRESHOLD: ${EVAL_AUTO_RESOLVE_THRESHOLD:-0.90}
+  CONFLICT_AUTO_RESOLVE_THRESHOLD: ${EVAL_CONFLICT_AUTO_RESOLVE_THRESHOLD:-0.85}
+  FULL_SWEEP_CRON: "0 2 * * *"
+  HF_HOME: /root/.cache/huggingface
+
+x-eval-app-volumes: &eval-app-volumes
+  - ./app:/app/app:ro
+  - ./evaluation:/app/evaluation:ro
+  - eval_hf_cache:/root/.cache/huggingface
+  - eval_uploads:/app/uploads
+
+x-eval-app-depends: &eval-app-depends
+  eval-postgres:
+    condition: service_healthy
+  eval-neo4j:
+    condition: service_healthy
+  eval-redis:
+    condition: service_healthy
+
+services:
+  # Idle container used to run evaluation scripts:
+  #   docker compose -f docker-compose.eval.yml --env-file .env.eval exec eval-runner python -m ...
+  eval-runner:
+    build: .
+    image: chronosgraph-eval-runner:local
+    container_name: chronosgraph-eval-runner
+    working_dir: /app
+    environment: *eval-app-env
+    volumes: *eval-app-volumes
+    depends_on: *eval-app-depends
+    command: ["tail", "-f", "/dev/null"]
+    networks: [eval_net]
+    restart: "no"
+
+  # Optional: API + worker for end-to-end smoke tests (profile "full").
+  eval-api:
+    profiles: ["full"]
+    build: .
+    image: chronosgraph-eval-runner:local
+    container_name: chronosgraph-eval-api
+    working_dir: /app
+    environment: *eval-app-env
+    volumes: *eval-app-volumes
+    depends_on: *eval-app-depends
+    ports:
+      - "127.0.0.1:${EVAL_API_PORT:-8001}:8000"
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    networks: [eval_net]
+    restart: "no"
+
+  eval-worker:
+    profiles: ["full"]
+    build: .
+    image: chronosgraph-eval-runner:local
+    container_name: chronosgraph-eval-worker
+    working_dir: /app
+    environment: *eval-app-env
+    volumes: *eval-app-volumes
+    depends_on: *eval-app-depends
+    command: ["celery", "-A", "app.worker.celery_app", "worker", "--loglevel=info", "--concurrency=1"]
+    networks: [eval_net]
+    restart: "no"
+
+  eval-postgres:
+    image: postgres:15-alpine
+    container_name: chronosgraph-eval-postgres
+    environment:
+      POSTGRES_USER: ${EVAL_POSTGRES_USER:-eval_user}
+      POSTGRES_PASSWORD: ${EVAL_POSTGRES_PASSWORD:?set EVAL_POSTGRES_PASSWORD in .env.eval}
+      POSTGRES_DB: ${EVAL_POSTGRES_DB:-chronosgraph_eval}
+    ports:
+      - "127.0.0.1:${EVAL_POSTGRES_PORT:-5434}:5432"
+    volumes:
+      - eval_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${EVAL_POSTGRES_USER:-eval_user} -d ${EVAL_POSTGRES_DB:-chronosgraph_eval}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [eval_net]
+    restart: "no"
+
+  eval-neo4j:
+    image: neo4j:5.18.0-community
+    container_name: chronosgraph-eval-neo4j
+    environment:
+      NEO4J_AUTH: ${EVAL_NEO4J_USER:-neo4j}/${EVAL_NEO4J_PASSWORD:?set EVAL_NEO4J_PASSWORD in .env.eval}
+      NEO4J_PLUGINS: '["apoc"]'   # downloaded on first start (needs internet)
+    ports:
+      - "127.0.0.1:${EVAL_NEO4J_HTTP_PORT:-7475}:7474"
+      - "127.0.0.1:${EVAL_NEO4J_BOLT_PORT:-7688}:7687"
+    volumes:
+      - eval_neo4j_data:/data
+    healthcheck:
+      test: ["CMD", "wget", "http://localhost:7474", "-O", "-"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    networks: [eval_net]
+    restart: "no"
+
+  eval-redis:
+    image: redis:7-alpine
+    container_name: chronosgraph-eval-redis
+    ports:
+      - "127.0.0.1:${EVAL_REDIS_PORT:-6380}:6379"
+    volumes:
+      - eval_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [eval_net]
+    restart: "no"
+
+networks:
+  eval_net:
+    name: chronosgraph_eval_net
+
+volumes:
+  eval_postgres_data:
+    name: chronosgraph_eval_postgres_data
+  eval_neo4j_data:
+    name: chronosgraph_eval_neo4j_data
+  eval_redis_data:
+    name: chronosgraph_eval_redis_data
+  eval_hf_cache:
+    name: chronosgraph_eval_hf_cache
+  eval_uploads:
+    name: chronosgraph_eval_uploads

@@ -7,6 +7,7 @@ from httpx import HTTPError
 from app.graph.neo4j_client import neo4j_client
 from app.llm.client import generate_completion
 from app.config import settings
+from app import instrumentation
 from app.resolution.entities import get_embedder
 
 logger = logging.getLogger(__name__)
@@ -25,11 +26,12 @@ If no clear entities or concepts are present, return an empty array.
 )
 async def extract_query_entities(query: str) -> list[str]:
     prompt = f"User Question: {query}"
-    response_json = await generate_completion(
-        system_prompt=SYSTEM_PROMPT,
-        user_prompt=prompt,
-        response_format={"type": "json_object"}
-    )
+    with instrumentation.tagged("query_entity_extraction"):
+        response_json = await generate_completion(
+            system_prompt=SYSTEM_PROMPT,
+            user_prompt=prompt,
+            response_format={"type": "json_object"}
+        )
     cleaned = response_json.strip()
     if cleaned.startswith("```json"):
         cleaned = cleaned[7:]
@@ -51,7 +53,8 @@ async def retrieve_context(workspace_id: int, query: str):
     3. Traverses graph to get facts and [:CONTRADICTS] edges.
     """
     # 1. Extract entities from query
-    query_entities = await extract_query_entities(query)
+    with instrumentation.timed("retrieval.query_entity_llm"):
+        query_entities = await extract_query_entities(query)
     logger.info(f"Extracted entities from query: {query_entities}")
     
     if not query_entities:
@@ -77,19 +80,20 @@ async def retrieve_context(workspace_id: int, query: str):
         workspace_entity_names.append(name)
     
     # Embed both as tensors for sentence_transformers.util.cos_sim
-    emb = get_embedder()
-    query_embs = emb.encode(query_entities, convert_to_tensor=True)
-    workspace_embs = emb.encode(workspace_entity_names, convert_to_tensor=True)
-    
-    sim_matrix = util.cos_sim(query_embs, workspace_embs)
-    
-    matched_entity_ids = []
-    for i in range(len(query_entities)):
-        for j in range(len(workspace_entity_names)):
-            if sim_matrix[i][j].item() >= 0.70: # Threshold for matching query entity to graph entity
-                entity_id = records[j]["id"]
-                if entity_id not in matched_entity_ids:
-                    matched_entity_ids.append(entity_id)
+    with instrumentation.timed("retrieval.embedding_match"):
+        emb = get_embedder()
+        query_embs = emb.encode(query_entities, convert_to_tensor=True)
+        workspace_embs = emb.encode(workspace_entity_names, convert_to_tensor=True)
+
+        sim_matrix = util.cos_sim(query_embs, workspace_embs)
+
+        matched_entity_ids = []
+        for i in range(len(query_entities)):
+            for j in range(len(workspace_entity_names)):
+                if sim_matrix[i][j].item() >= 0.70: # Threshold for matching query entity to graph entity
+                    entity_id = records[j]["id"]
+                    if entity_id not in matched_entity_ids:
+                        matched_entity_ids.append(entity_id)
                 
     if not matched_entity_ids:
         logger.info("No matching entities found in the graph.")
@@ -124,8 +128,9 @@ async def retrieve_context(workspace_id: int, query: str):
            f2.evidence AS conflicting_evidence
     """
     
-    async with neo4j_client.driver.session() as session:
-        result = await session.run(traversal_query, workspace_id=workspace_id, matched_names=list(matched_entity_ids))
-        retrieved_data = await result.data()
+    with instrumentation.timed("retrieval.cypher"):
+        async with neo4j_client.driver.session() as session:
+            result = await session.run(traversal_query, workspace_id=workspace_id, matched_names=list(matched_entity_ids))
+            retrieved_data = await result.data()
         
     return retrieved_data

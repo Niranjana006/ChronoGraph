@@ -7,6 +7,7 @@ from httpx import HTTPError
 from app.graph.neo4j_client import neo4j_client
 from app.llm.client import generate_completion
 from app.config import settings
+from app import instrumentation
 
 logger = logging.getLogger(__name__)
 
@@ -42,11 +43,12 @@ Evidence: "{ev2}"
 
 Do these two facts contradict each other given they overlap in time?
 """
-    response_json = await generate_completion(
-        system_prompt=SYSTEM_PROMPT,
-        user_prompt=prompt,
-        response_format={"type": "json_object"}
-    )
+    with instrumentation.tagged("audit"):
+        response_json = await generate_completion(
+            system_prompt=SYSTEM_PROMPT,
+            user_prompt=prompt,
+            response_format={"type": "json_object"}
+        )
     return json.loads(response_json)
 
 async def audit_workspace(workspace_id: int):
@@ -83,6 +85,8 @@ async def audit_workspace(workspace_id: int):
     async with neo4j_client.driver.session() as session:
         result = await session.run(overlap_query, workspace_id=workspace_id)
         overlaps = [record.data() async for record in result]
+
+    instrumentation.count("audit.candidate_pairs", len(overlaps))
         
     if not overlaps:
         logger.info("No new overlaps found.")
@@ -95,6 +99,7 @@ async def audit_workspace(workspace_id: int):
     for overlap in overlaps:
         f1_id = overlap['f1_id']
         f2_id = overlap['f2_id']
+        instrumentation.count("audit.pairs_judged")
         
         try:
             llm_result = await validate_conflict_llm(
@@ -137,6 +142,7 @@ async def audit_workspace(workspace_id: int):
                                       explanation=explanation)
                 
                 logger.info(f"Logged CONTRADICTS edge between {f1_id} and {f2_id} (status: {status})")
+                instrumentation.count("audit.conflicts")
                 conflicts_found += 1
             else:
                 # To prevent re-auditing false positives indefinitely, we could mark a NON_CONFLICT edge,
@@ -150,8 +156,10 @@ async def audit_workspace(workspace_id: int):
                 async with neo4j_client.driver.session() as session:
                     await session.run(skip_query, f1_id=f1_id, f2_id=f2_id, workspace_id=workspace_id)
                 logger.info(f"Marked NON_CONFLICT between {f1_id} and {f2_id}")
+                instrumentation.count("audit.non_conflicts")
 
         except Exception as e:
             logger.error(f"Failed to validate overlap pair {f1_id} vs {f2_id}: {e}")
+            instrumentation.count("audit.errors")
             
     return conflicts_found

@@ -4,6 +4,7 @@ from pydantic import BaseModel, Field
 from typing import Dict
 from app.graph.neo4j_client import neo4j_client
 from app.llm.client import generate_completion
+from app import instrumentation
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +38,7 @@ async def resolve_temporal(workspace_id: int):
         return 0
         
     logger.info(f"Found {len(records)} facts needing temporal normalization.")
+    instrumentation.count("temporal.facts_to_normalize", len(records))
     
     # Process in batches of 10 to avoid huge LLM context windows
     batch_size = 10
@@ -52,11 +54,12 @@ async def resolve_temporal(workspace_id: int):
         }
         
         try:
-            response_text = await generate_completion(
-                system_prompt="You are a strict JSON data extractor. Output ONLY valid JSON matching the schema.",
-                user_prompt=json.dumps(prompt_data),
-                response_format={"type": "json_object"}
-            )
+            with instrumentation.tagged("temporal_normalization"):
+                response_text = await generate_completion(
+                    system_prompt="You are a strict JSON data extractor. Output ONLY valid JSON matching the schema.",
+                    user_prompt=json.dumps(prompt_data),
+                    response_format={"type": "json_object"}
+                )
             
             parsed_json = json.loads(response_text)
             # Validate schema

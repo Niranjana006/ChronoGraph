@@ -4,6 +4,7 @@ from typing import List, Optional
 from pydantic import BaseModel, Field
 
 from app.llm.client import generate_completion
+from app import instrumentation
 
 logger = logging.getLogger(__name__)
 
@@ -67,11 +68,12 @@ async def extract_graph_from_chunk(text_chunk: str) -> ExtractionSchema:
     Returns a validated Pydantic model.
     """
     logger.info("Extracting graph from chunk...")
-    response_json_str = await generate_completion(
-        system_prompt=SYSTEM_PROMPT,
-        user_prompt=text_chunk,
-        response_format={"type": "json_object"}
-    )
+    with instrumentation.tagged("extraction"):
+        response_json_str = await generate_completion(
+            system_prompt=SYSTEM_PROMPT,
+            user_prompt=text_chunk,
+            response_format={"type": "json_object"}
+        )
     
     try:
         # Pydantic will validate the structure

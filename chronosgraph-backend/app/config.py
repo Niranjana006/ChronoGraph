@@ -17,6 +17,16 @@ class Settings(BaseSettings):
     conflict_auto_resolve_threshold: float = 0.80
     full_sweep_cron: str = "0 2 * * *"
 
+    # --- Optional experiment flags. Defaults preserve existing behaviour. ---
+    # Redis prompt cache on/off (evaluation sets this to False).
+    llm_cache_enabled: bool = True
+    # Artificial sleep (seconds) before each outgoing LLM request (was hard-coded 2.0).
+    llm_throttle_seconds: float = 2.0
+    # None = keep the OpenAI SDK default (2 internal retries); 0 makes retries visible to tenacity.
+    llm_max_retries: int | None = None
+    # Enables app.instrumentation recording (still requires a Recorder to be active).
+    chronos_metrics: bool = False
+
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
 settings = Settings()

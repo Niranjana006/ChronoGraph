@@ -3,6 +3,7 @@ from sentence_transformers import SentenceTransformer
 from sklearn.metrics.pairwise import cosine_similarity
 from app.graph.neo4j_client import neo4j_client
 from app.config import settings
+from app import instrumentation
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +36,7 @@ async def resolve_entities(workspace_id: int):
         return []
 
     entities = [record["name"] for record in records]
+    instrumentation.count("er.entities", len(entities))
     
     # 2. Generate embeddings
     logger.info(f"Generating embeddings for {len(entities)} entities...")
@@ -54,6 +56,7 @@ async def resolve_entities(workspace_id: int):
             name_a = entities[i]
             name_b = entities[j]
             score = float(similarity_matrix[i][j])
+            instrumentation.count("er.pairs_compared")
             
             # Log the similarity scores for calibration
             logger.info(f"Similarity Score: '{name_a}' vs '{name_b}' = {score:.4f}")
@@ -84,6 +87,7 @@ async def resolve_entities(workspace_id: int):
                         "name_b": name_b
                     })
                     merged_pairs.append((name_b, name_a, score))
+                    instrumentation.count("er.merges")
                     
                     processed_entities.add(name_a)
                     processed_entities.add(name_b)
@@ -93,6 +97,7 @@ async def resolve_entities(workspace_id: int):
             elif score >= 0.75:
                 # Borderline candidate for manual review
                 logger.info(f"Merge Candidate found: '{name_a}' and '{name_b}' (score: {score:.4f})")
+                instrumentation.count("er.merge_candidates")
                 candidate_query = """
                 CREATE (mc:MergeCandidate {
                     workspace_id: $workspace_id,

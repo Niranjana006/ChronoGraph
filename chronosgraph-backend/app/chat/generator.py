@@ -4,6 +4,7 @@ from tenacity import retry, wait_exponential, stop_after_attempt, retry_if_excep
 from httpx import HTTPError
 
 from app.llm.client import generate_completion
+from app import instrumentation
 
 logger = logging.getLogger(__name__)
 
@@ -91,11 +92,12 @@ User Question: {query}
     
     logger.info(f"Generating LLM response with {len(retrieved_data)} context records.")
     
-    response_json = await generate_completion(
-        system_prompt=SYSTEM_PROMPT,
-        user_prompt=prompt,
-        response_format={"type": "json_object"}
-    )
+    with instrumentation.tagged("answer_generation"):
+        response_json = await generate_completion(
+            system_prompt=SYSTEM_PROMPT,
+            user_prompt=prompt,
+            response_format={"type": "json_object"}
+        )
     
     try:
         return json.loads(response_json)
